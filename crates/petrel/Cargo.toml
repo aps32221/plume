@@ -1,0 +1,8 @@
+[package]
+name = "petrel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+plume = { path = "../plume" }
