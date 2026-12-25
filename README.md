@@ -16,7 +16,7 @@ It contains no code from Blink, Gecko or WebKit. The HTML parser, CSS cascade, l
 - **Easy to embed.** The core renders into a plain `&mut [u32]` buffer. It needs no window, no GPU and no network. Everything a page wants from outside goes through one trait, `Host`, so your program decides what a page may do.
 - **Light on memory.** A browser built on Plume used 4 to 8 times less memory than Edge on five test pages. Elements that match the same rules share one style, fonts are memory-mapped, and the image and glyph caches have upper limits.
 - **Measured in the open.** Results from the official web platform tests are listed below, weak areas included. The test versions are pinned, so you can repeat them.
-- **Partly proved.** Line breaking, margin collapsing and multi-threaded painting have models proved in Lean 4, and random tests tie the Rust code to those models.
+- **Partly proved.** Nine algorithms, most of them about memory and speed, have models proved in Lean 4: cache limits, style sharing, restyling, blurring, thread scheduling and more. Random tests compare the Rust code with most of them.
 - **Free to use.** MIT or Apache-2.0, at your choice. Commercial use is fine.
 
 It suits HTML-to-image rendering, app interfaces written in HTML, automated page checks, and learning how a browser works. It is version 0.1 and **not a replacement for Chrome or Firefox**: large modern sites may look wrong or miss features. See [What is missing](#what-is-missing).
@@ -130,16 +130,42 @@ JavaScript runs in an interpreter without a JIT, so pages with heavy scripts are
 
 ## Proofs
 
-[proofs/Plume.lean](proofs/Plume.lean) contains no `sorry`. It proves properties of **models** of the algorithms:
+[proofs/Plume.lean](proofs/Plume.lean) proves properties of **models** of nine algorithms, most of them about memory and speed. It contains no `sorry`.
+
+**Memory**
+
+| Theorem | Meaning |
+|---|---|
+| `Sharing.same`, `Sharing.fewest` | Sharing styles never changes a result, and stores one style per combination of rules and parent, which is the fewest possible |
+| `Caches.ceiling` | The glyph and word caches never hold more than their limit plus one entry, however long the program runs |
+| `Budget.ceiling`, `Budget.keeps` | Decoded pictures stay within the budget, unless the current frame alone needs more. Nothing the frame uses is thrown away |
+| `Budget.oldest_first`, `Budget.lazy` | Pictures unused for longest go first, and no more of them than necessary |
+| `Lines.must_remember` | One-pass line breaking has to remember the width used so far, so that state cannot be saved |
+
+**Speed**
+
+| Theorem | Meaning |
+|---|---|
+| `Restyle.same`, `Restyle.local_work` | Restyling after a change gives the same result as starting over, and computes no more styles than there are elements in the affected parts |
+| `Restyle.stops` | If an element's new style looks the same to its children, the work stops there |
+| `Blur.same`, `Blur.linear` | The running sum gives exactly the blur, with at most 2 additions per sample in each pass, whatever the radius |
+| `Threads.even`, `Threads.twice` | Handing the next band to the next free thread takes at most twice as long as the best possible split |
+| `Caches.rare` | A cache is emptied only after more than a full cache of new entries has arrived |
+| `Lines.must_read` | Line breaking has to look at every item, so linear time cannot be beaten |
+
+**Correctness**
 
 | Theorem | Meaning |
 |---|---|
 | `Lines.fewest`, `Lines.valid` | Greedy line breaking always gives a valid result with the fewest lines |
-| `Lines.must_read`, `Lines.must_remember` | A correct algorithm has to look at every item, and a one-pass one has to remember the width used so far |
 | `Margins.collapse_spec`, `Margins.strut_eq` | Keeping two numbers gives the margin the CSS specification defines, at any nesting depth |
 | `Bands.one_owner` | In multi-threaded painting, each row of pixels belongs to exactly one band |
 
-The Rust code itself is not proved. The random tests in [crates/plume/tests/model.rs](crates/plume/tests/model.rs) check that it behaves like the models.
+What this does not say:
+
+- The Rust code itself is not proved. Random tests in [crates/plume/tests/model.rs](crates/plume/tests/model.rs) compare it with the models, except for the thread schedule and the amounts of work, which they do not measure.
+- The models simplify. Blurring uses whole numbers instead of floating point, the thread model ignores the cost of starting threads, and `Restyle` assumes that the right styles were marked as out of date.
+- There is no proof that the engine as a whole is the fastest or the smallest. For that, see the measurements above.
 
 ## Development
 
