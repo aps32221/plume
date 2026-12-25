@@ -17,7 +17,7 @@ JS = r'''(() => {
   b.style.width = '';
   o.restyle = best(5, 4, i => { b.style.fontSize = (15 + i % 2) + 'px'; flush(); });
   b.style.fontSize = ''; flush();
-  const p = b.querySelector('p,span,td') || b.firstElementChild;
+  const p = [...b.querySelectorAll('p,span,td')].find(e => e.firstChild && e.firstChild.nodeType === 3);
   o.small = best(5, 20, i => { p.firstChild.data = i % 2 ? 'one' : 'another'; flush(); });
   o.build = best(5, 2, () => { b.innerHTML = h; flush(); });
   o.height = Math.round(b.offsetHeight); o.nodes = document.getElementsByTagName('*').length;
