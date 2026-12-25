@@ -51,7 +51,7 @@ atoms! {
     tabindex, contenteditable, xlink_href = "xlink:href", preserveAspectRatio, gradientUnits,
     gradientTransform, spreadMethod, opacity, async_ = "async", defer, onclick, loading, spellcheck,
     popover, layout, text_anchor = "text-anchor", dominant_baseline = "dominant-baseline", dx, dy,
-    maxlength, step, pattern, novalidate, download, shadowrootmode, selectedcontent, universal = "*",
+    maxlength, step, pattern, novalidate, download, shadowrootmode, selectedcontent, universal = "*", marker_ = "marker", filter_ = "filter",
 }
 
 struct Interner {

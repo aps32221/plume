@@ -35,6 +35,7 @@ fn dump_node(doc: &Document, id: NodeId, depth: usize, out: &mut String) {
                 Ns::Html => "",
                 Ns::Svg => "svg ",
                 Ns::MathMl => "math ",
+                Ns::Other => "",
             };
             out.push_str(&format!("<{}{}>\n", ns, e.name));
             let mut attrs: Vec<(String, &str)> = e

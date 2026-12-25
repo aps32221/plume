@@ -1,0 +1,16 @@
+<!doctype html><meta charset=utf-8><title>frames</title><body style="font:16px sans-serif">
+<iframe id=a name=fa srcdoc="<body style='background:#dff'>inline <b>doc</b><script>parent.postMessage({hi:[1,undefined,new Date(5)],m:new Map([[1,2]])},'*');var x=7;</script>" width=300 height=80></iframe>
+<iframe id=b src="data:text/html,<body style='background:%23fdd'>foreign<script>onmessage=e=>{e.source.postMessage('echo '+e.data+' from '+e.origin,'*');if(e.ports[0])e.ports[0].postMessage('via port')};let r;try{r=parent.document.title}catch(e){r=e.name}parent.postMessage(['foreign sees',r],'*')</script>" width=300 height=80></iframe>
+<iframe id=c sandbox srcdoc="no script<script>parent.postMessage('BAD','*')</script>" style="transform:rotate(-4deg)" height=60></iframe>
+<iframe id=e src="t1.html" width=300 height=100></iframe>
+<pre id=o></pre>
+<script>
+const log=(...x)=>{document.getElementById('o').textContent+=x.map(v=>typeof v=='string'?v:JSON.stringify(v)).join(' ')+'\n'};
+onmessage=e=>{log('msg',e.origin,e.data instanceof Array?e.data:e.data.hi?[e.data.hi.length,1 in e.data.hi,e.data.hi[2]instanceof Date,e.data.m&&e.data.m.get(1)]:e.data,'src a',e.source===a.contentWindow,'src b',e.source===b.contentWindow)};
+const d=document.createElement('iframe');document.body.append(d);log('blank',d.contentDocument.body?'body':'none',d.contentWindow.parent===window,d.contentWindow.Array===Array,d.contentWindow.frameElement===d);
+d.contentDocument.write('<p id=w>written</p><script>top.wrote=1<\/script>');d.contentDocument.close();log('write',d.contentDocument.getElementById('w').textContent,window.wrote);
+onload=()=>{log('load',a.contentWindow.x,a.contentDocument.body.textContent.slice(0,10),length,window[0]===a.contentWindow,fa===a.contentWindow,frames.length);
+try{b.contentWindow.document}catch(e){log('b',e.name)} log('bdoc',b.contentDocument,'c',c.contentDocument,'e',e.contentDocument&&e.contentDocument.title);
+const ch=new MessageChannel;ch.port1.onmessage=e=>log('port',e.data);b.contentWindow.postMessage('ping','*',[ch.port2]);
+d.remove();log('gone',d.contentWindow)};
+</script>

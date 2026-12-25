@@ -1,0 +1,18 @@
+[package]
+name = "plume-js"
+description = "JavaScript, DOM bindings and WebAssembly for Plume"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+plume = { path = "../plume" }
+plume-media = { path = "../plume-media" }
+rquickjs = { version = "0.15", features = ["loader"] }
+wasmi = "2"
+url = "2.5"
+encoding_rs = "0.8"
+getrandom = "0.3"
+sha1 = "0.10"
+sha2 = "0.10"
+serde_json = "1"

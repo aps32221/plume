@@ -1,0 +1,16 @@
+<!doctype html><title>t</title><body><p id=a class="x y">hi <b>there</b></p><ul id=l></ul><input id=i value=q><button id=b>go</button>
+<script>
+console.log(document.querySelector('#a').textContent, document.body.children.length);
+const l=document.getElementById('l'); for(let i=0;i<3;i++){const li=document.createElement('li'); li.textContent='item '+i; l.append(li);}
+console.log(l.innerHTML, l.children.length, document.title);
+document.querySelector('#b').addEventListener('click',e=>console.log('clicked',e.type,e.target.id)); b.click();
+setTimeout(()=>console.log('timer'),10); Promise.resolve().then(()=>console.log('micro'));
+console.log(getComputedStyle(a).display, a.getBoundingClientRect(), a.classList.contains('y'));
+a.style.color='red'; console.log(a.outerHTML, getComputedStyle(a).color);
+document.addEventListener('DOMContentLoaded',()=>console.log('dcl')); window.onload=()=>console.log('load', document.readyState);
+document.write('<i id=w>written</i>'); 
+</script><script>console.log(w.textContent, new URL('../x?y=1#z','http://a.b/c/d/').href, structuredClone({a:[1,new Date(0)]}));
+const wasm=new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,7,1,3,97,100,100,0,0,10,9,1,7,0,32,0,32,1,106,11]);
+WebAssembly.instantiate(wasm).then(({instance})=>console.log('wasm 2+3 =',instance.exports.add(2,3)));
+fetch('first.html').then(r=>r.text()).then(t=>console.log('fetched',t.length)); requestAnimationFrame(t=>console.log('raf')); null.x
+</script>

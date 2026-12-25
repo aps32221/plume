@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/plume", "crates/plume-cli", "crates/petrel"]
+members = ["crates/plume-media", "crates/plume", "crates/plume-js", "crates/plume-cli"]
 
 [workspace.package]
 version = "0.1.0"

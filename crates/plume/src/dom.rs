@@ -1,6 +1,8 @@
 //! Arena DOM. A node is 48 bytes: five `u32` links plus a 24-byte payload.
 
 use crate::atom::{t, Atom};
+use crate::style::damage::*;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct NodeId(pub u32);
@@ -31,6 +33,7 @@ pub enum Ns {
     Html,
     Svg,
     MathMl,
+    Other,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,9 +111,30 @@ pub enum Quirks {
 
 pub struct Document {
     pub nodes: Vec<Node>,
+    /// Released slots.
+    free: Vec<NodeId>,
     pub quirks: Quirks,
+    /// Scripts run on this document, so `<noscript>` is not shown.
+    pub scripting: bool,
+    /// Checkedness changed by the user or by script.
+    pub checked: crate::atom::FxMap<NodeId, bool>,
     /// Bumped by every mutation, so callers can tell when to restyle.
     pub version: u32,
+    /// Holds, or has held, an `<iframe>`.
+    pub framed: bool,
+    /// Likewise for `<video>` and `<audio>`.
+    pub playing: bool,
+    /// The top layer: elements shown above everything else, last on top.
+    pub over: Vec<(NodeId, Over)>,
+    /// What changed since the document was last styled, judged by what the style sheets look at.
+    pub damage: Damage,
+    pub reach: Option<Rc<Reach>>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Over {
+    Modal,
+    Popover,
+    Full,
 }
 
 impl Default for Document {
@@ -121,20 +145,211 @@ impl Default for Document {
 
 impl Document {
     pub fn new() -> Self {
-        let mut d = Document { nodes: Vec::new(), quirks: Quirks::No, version: 0 };
+        let mut d = Document { nodes: Vec::new(), free: Vec::new(), quirks: Quirks::No, scripting: false, checked: Default::default(), version: 0, framed: false, playing: false, over: vec![], damage: Damage::default(), reach: None };
         d.create(NodeData::Document);
         d
     }
     #[inline]
+    /// Make sure that ids below `n` name something, for script that still holds nodes of a replaced document.
+    pub fn pad(&mut self, n: usize) {
+        while self.nodes.len() < n {
+            let e = NodeId::NONE;
+            self.nodes.push(Node { parent: e, prev: e, next: e, first: e, last: e, data: NodeData::Fragment });
+        }
+    }
     pub fn create(&mut self, data: NodeData) -> NodeId {
-        let id = NodeId(self.nodes.len() as u32);
         let n = NodeId::NONE;
-        self.nodes.push(Node { parent: n, prev: n, next: n, first: n, last: n, data });
-        id
+        let node = Node { parent: n, prev: n, next: n, first: n, last: n, data };
+        if let Some(id) = self.free.pop() {
+            self.nodes[id.0 as usize] = node;
+            return id;
+        }
+        self.nodes.push(node);
+        NodeId(self.nodes.len() as u32 - 1)
+    }
+    /// The top of the tree `id` is in. Template contents count as part of their template.
+    pub fn top(&self, id: NodeId) -> NodeId {
+        self.ancestors(id).last().unwrap_or(id)
+    }
+    /// Release a detached tree. Nothing may refer to its nodes afterwards.
+    pub fn free_tree(&mut self, id: NodeId) -> Vec<NodeId> {
+        let mut v = vec![id];
+        let mut i = 0;
+        while i < v.len() {
+            let n = v[i];
+            v.extend(self.children(n));
+            if let Some(t) = self.elem(n).and_then(|e| e.template.opt()) {
+                v.push(t);
+            }
+            i += 1;
+        }
+        for n in &v {
+            let x = NodeId::NONE;
+            *self.node_mut(*n) = Node { parent: x, prev: x, next: x, first: x, last: x, data: NodeData::Fragment };
+        }
+        self.free.extend(&v);
+        self.over.retain(|o| !v.contains(&o.0));
+        v
+    }
+    /// Move the children of `root` in another document into a new fragment here.
+    pub fn adopt(&mut self, mut from: Document, root: NodeId) -> NodeId {
+        let frag = self.create(NodeData::Fragment);
+        let mut todo = vec![(root, frag)];
+        while let Some((src, dst)) = todo.pop() {
+            let kids: Vec<NodeId> = from.children(src).collect();
+            for k in kids {
+                let mut data = std::mem::replace(&mut from.node_mut(k).data, NodeData::Fragment);
+                if let NodeData::Element(e) = &mut data {
+                    if let Some(t) = e.template.opt() {
+                        e.template = self.create(NodeData::Fragment);
+                        todo.push((t, e.template));
+                    }
+                }
+                let n = self.create(data);
+                self.append(dst, n);
+                todo.push((k, n));
+            }
+        }
+        frag
+    }
+    pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        let copy = |d: &mut Document, n: NodeId| -> (NodeId, Option<(NodeId, NodeId)>) {
+            let data = match &d.node(n).data {
+                NodeData::Text(s) => NodeData::Text(s.clone()),
+                NodeData::Comment(s) => NodeData::Comment(s.clone()),
+                NodeData::Pi(p) => NodeData::Pi(p.clone()),
+                NodeData::Doctype(t) => NodeData::Doctype(Box::new(Doctype { name: t.name.clone(), public: t.public.clone(), system: t.system.clone() })),
+                NodeData::Element(e) => {
+                    let (name, ns, attrs, t) = (e.name, e.ns, e.attrs.clone(), e.template);
+                    let c = d.create_element(name, ns, attrs);
+                    let ct = d.elem(c).unwrap().template;
+                    return (c, t.opt().zip(ct.opt()));
+                }
+                _ => NodeData::Fragment,
+            };
+            (d.create(data), None)
+        };
+        let (top, t) = copy(self, id);
+        let mut todo = vec![];
+        if deep {
+            todo.push((id, top));
+            todo.extend(t);
+        }
+        while let Some((src, dst)) = todo.pop() {
+            let kids: Vec<NodeId> = self.children(src).collect();
+            for k in kids {
+                let (n, t) = copy(self, k);
+                self.append(dst, n);
+                todo.push((k, n));
+                todo.extend(t);
+            }
+        }
+        top
+    }
+    /// Put an element into the top layer.
+    pub fn raise(&mut self, n: NodeId, k: Over) {
+        self.over.retain(|o| *o != (n, k));
+        self.over.push((n, k));
+        self.hurt(n, ALL | BUILD | HAS);
+    }
+    pub fn lower(&mut self, n: NodeId, k: Over) {
+        if let Some(i) = self.over.iter().position(|o| *o == (n, k)) {
+            self.over.remove(i);
+            self.hurt(n, ALL | BUILD | HAS);
+        }
+    }
+    /// Whether a node is in the document.
+    pub fn live(&self, mut n: NodeId) -> bool {
+        while n != NodeId::DOC {
+            match self.nodes.get(n.0 as usize) {
+                Some(x) => n = x.parent,
+                None => return false,
+            }
+        }
+        true
+    }
+    /// Something changed that nobody can say more about.
+    pub fn touch(&mut self) {
+        self.version += 1;
+        self.damage.all = true;
+    }
+    pub fn touch_sheets(&mut self) {
+        self.version += 1;
+        self.damage.sheets = true;
+    }
+    /// A change at `n` with the given consequences.
+    pub fn hurt(&mut self, n: NodeId, bits: u16) {
+        self.version += 1;
+        if !self.damage.all && self.live(n) {
+            self.damage.add(n, bits);
+        }
+    }
+    fn makes_sheets(e: &Element) -> bool {
+        matches!(e.name, t::style | t::link | t::base)
+    }
+    /// An attribute is about to change; `None` removes it.
+    fn attr_changes(&mut self, id: NodeId, name: Atom, new: Option<&str>) {
+        self.version += 1;
+        if self.damage.all || !self.live(id) {
+            return;
+        }
+        let Some(e) = self.elem(id) else { return };
+        let sheets = Self::makes_sheets(e);
+        let bits = match &self.reach {
+            Some(r) => r.attr_bits(e, name, new),
+            None => ALL,
+        };
+        if sheets {
+            self.damage.sheets = true;
+            self.damage.all |= self.is_html(id, t::base);
+        }
+        self.damage.add(id, bits);
+    }
+    /// `id` was put into `parent`, or is about to leave it.
+    fn kid_changes(&mut self, parent: NodeId, id: NodeId) {
+        if self.damage.all || !self.live(parent) {
+            return;
+        }
+        let mut bits = match self.node(id).data {
+            NodeData::Element(_) => KIDS,
+            NodeData::Text(_) => TEXT,
+            NodeData::Comment(_) | NodeData::Pi(_) => return,
+            _ => KIDS | TEXT,
+        };
+        let (mut sheets, mut base) = (self.is_html(parent, t::style), false);
+        for e in std::iter::once(id).chain(self.descendants(id)).filter_map(|n| self.elem(n)) {
+            sheets |= Self::makes_sheets(e);
+            base |= e.is(t::base);
+        }
+        if self.reach.as_ref().is_some_and(|r| r.has_in(self, id)) {
+            bits |= HAS;
+        }
+        self.damage.sheets |= sheets;
+        self.damage.all |= base || self.reach.is_none();
+        self.damage.add(parent, bits);
+    }
+    /// Checkedness changed without the attribute changing.
+    pub fn checked_changes(&mut self, n: NodeId) {
+        self.attr_changes(n, t::checked, None);
+    }
+    /// The text of `n` changed.
+    pub fn text_changes(&mut self, n: NodeId) {
+        self.version += 1;
+        if let Some(p) = self.node(n).parent.opt().filter(|_| matches!(self.node(n).data, NodeData::Text(_))) {
+            self.kid_changes(p, n);
+        }
+    }
+    pub fn is_over(&self, n: NodeId, k: Over) -> bool {
+        self.over.contains(&(n, k))
+    }
+    pub fn full(&self) -> Option<NodeId> {
+        self.over.iter().rfind(|o| o.1 == Over::Full).map(|o| o.0)
     }
     pub fn create_element(&mut self, name: Atom, ns: Ns, attrs: Vec<Attr>) -> NodeId {
         let mut e = Element { name, ns, attrs, id: t::empty, classes: Box::new([]), template: NodeId::NONE };
         refresh_cached(&mut e);
+        self.framed |= name == t::iframe;
+        self.playing |= name == t::video || name == t::audio;
         if name == t::template && ns == Ns::Html {
             e.template = self.create(NodeData::Fragment);
         }
@@ -142,7 +357,13 @@ impl Document {
     }
     #[inline]
     pub fn node(&self, id: NodeId) -> &Node {
-        &self.nodes[id.0 as usize]
+        static NOWHERE: Node = Node { parent: NodeId::NONE, prev: NodeId::NONE, next: NodeId::NONE, first: NodeId::NONE, last: NodeId::NONE, data: NodeData::Fragment };
+        self.nodes.get(id.0 as usize).unwrap_or(&NOWHERE)
+    }
+    /// A neighbour of a node; none for an id that names no node.
+    #[inline]
+    pub fn link(&self, id: NodeId, f: impl Fn(&Node) -> NodeId) -> NodeId {
+        self.nodes.get(id.0 as usize).map_or(NodeId::NONE, f)
     }
     #[inline]
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
@@ -167,6 +388,9 @@ impl Document {
             _ => None,
         }
     }
+    pub fn is_checked(&self, id: NodeId) -> bool {
+        self.checked.get(&id).copied().unwrap_or_else(|| self.attr(id, t::checked).is_some())
+    }
     pub fn is_html(&self, id: NodeId, name: Atom) -> bool {
         self.elem(id).is_some_and(|e| e.is(name))
     }
@@ -174,7 +398,7 @@ impl Document {
         self.elem(id)?.attr(name)
     }
     pub fn set_attr(&mut self, id: NodeId, name: Atom, value: &str) {
-        self.version += 1;
+        self.attr_changes(id, name, Some(value));
         if let Some(e) = self.elem_mut(id) {
             match e.attrs.iter_mut().find(|a| a.name == name) {
                 Some(a) => a.value = value.into(),
@@ -184,7 +408,7 @@ impl Document {
         }
     }
     pub fn remove_attr(&mut self, id: NodeId, name: Atom) {
-        self.version += 1;
+        self.attr_changes(id, name, None);
         if let Some(e) = self.elem_mut(id) {
             e.attrs.retain(|a| a.name != name);
             refresh_cached(e);
@@ -197,6 +421,7 @@ impl Document {
         if parent.is_none() {
             return;
         }
+        self.kid_changes(parent, id);
         if prev.is_some() {
             self.node_mut(prev).next = next;
         } else {
@@ -235,6 +460,11 @@ impl Document {
         } else {
             self.node_mut(parent).last = id;
         }
+        self.kid_changes(parent, id);
+        // It may have been styled in another place.
+        if !self.damage.all && matches!(self.node(id).data, NodeData::Element(_)) && self.live(parent) {
+            self.damage.add(id, SUB);
+        }
     }
     pub fn append(&mut self, parent: NodeId, id: NodeId) {
         self.insert_before(parent, id, NodeId::NONE)
@@ -244,7 +474,7 @@ impl Document {
         if prev.is_some() {
             if let NodeData::Text(s) = &mut self.node_mut(prev).data {
                 s.push_str(&text);
-                self.version += 1;
+                self.text_changes(prev);
                 return;
             }
         }
@@ -257,11 +487,11 @@ impl Document {
         }
     }
     pub fn children(&self, id: NodeId) -> Children<'_> {
-        Children { doc: self, cur: self.node(id).first }
+        Children { doc: self, cur: self.link(id, |n| n.first) }
     }
     /// Pre-order traversal of the descendants of `root` (excluding it).
     pub fn descendants(&self, root: NodeId) -> Descendants<'_> {
-        Descendants { doc: self, root, cur: self.node(root).first }
+        Descendants { doc: self, root, cur: self.link(root, |n| n.first) }
     }
     pub fn text_content(&self, id: NodeId) -> String {
         let mut out = String::new();

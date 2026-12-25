@@ -111,6 +111,7 @@ fn heading(n: Atom) -> bool {
 
 fn special(e: &Element) -> bool {
     match e.ns {
+        Ns::Other => false,
         Ns::Html => matches!(
             e.name,
             t::address | t::applet | t::area | t::article | t::aside | t::base | t::basefont | t::bgsound | t::blockquote
@@ -149,6 +150,7 @@ enum Scope {
 impl Parser {
     pub fn new(input: String, scripting: bool) -> Self {
         let mut doc = Document::new();
+        doc.scripting = scripting;
         doc.nodes.reserve(input.len() / 32);
         Parser {
             tok: Tokenizer::new(input),
@@ -1785,6 +1787,7 @@ fn clone_children(doc: &mut Document, from: NodeId, to: NodeId) {
 fn html_integration(e: &Element) -> bool {
     match e.ns {
         Ns::Svg => matches!(e.name, t::foreignObject | t::desc | t::title),
+        Ns::Other => false,
         Ns::MathMl => {
             e.name == t::annotation_xml
                 && e.attr(t::encoding).is_some_and(|v| {
