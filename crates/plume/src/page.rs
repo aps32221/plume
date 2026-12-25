@@ -63,7 +63,6 @@ struct Scaled {
 pub struct Images {
     map: RefCell<FxMap<Rc<str>, Img>>,
     wanted: RefCell<Vec<Rc<str>>>,
-    bytes: Cell<usize>,
     clock: Cell<u64>,
     pub budget: Cell<usize>,
     fonts: Rc<FontCx>,
@@ -90,7 +89,7 @@ pub struct Video {
 }
 impl Images {
     fn new(fonts: Rc<FontCx>) -> Images {
-        Images { map: Default::default(), wanted: Default::default(), bytes: Cell::new(0), clock: Cell::new(0), budget: Cell::new(48 << 20), fonts, canvases: Default::default(), frames: Default::default(), videos: Default::default(), anims: Default::default(), stills: Default::default(), areas: Default::default(), noting: Cell::new(false) }
+        Images { map: Default::default(), wanted: Default::default(), clock: Cell::new(0), budget: Cell::new(48 << 20), fonts, canvases: Default::default(), frames: Default::default(), videos: Default::default(), anims: Default::default(), stills: Default::default(), areas: Default::default(), noting: Cell::new(false) }
     }
     fn provide(&self, url: &str, data: Option<(Vec<u8>, &str)>) {
         let img = data.and_then(|(d, ct)| self.load(d, ct)).unwrap_or(Img { state: ImageState::Failed, data: ImgData::None, scaled: vec![] });
@@ -116,9 +115,7 @@ impl Images {
     }
     fn unscale(&self, url: &str) {
         if let Some(i) = self.map.borrow_mut().get_mut(url) {
-            for s in i.scaled.drain(..) {
-                self.bytes.set(self.bytes.get().saturating_sub(s.bmp.px.len() * 4));
-            }
+            i.scaled = vec![];
         }
     }
     /// Time until an image on the screen moves on.
@@ -163,7 +160,6 @@ impl Images {
         for i in self.map.borrow_mut().values_mut() {
             i.scaled = vec![];
         }
-        self.bytes.set(0);
         self.anims.borrow_mut().clear();
         self.areas.borrow_mut().clear();
     }
@@ -188,23 +184,16 @@ impl Images {
         Some(Img { state: ImageState::Ready(Some(w as f32), Some(h as f32), None), data: ImgData::Raster(d.into()), scaled: vec![] })
     }
     pub fn heap_bytes(&self) -> usize {
-        let enc: usize = self.map.borrow().values().map(|i| if let ImgData::Raster(d) = &i.data { d.len() } else { 0 }).sum();
-        enc + self.bytes.get() + self.anims.borrow().values().map(|a| a.heap_bytes()).sum::<usize>()
+        let size = |i: &Img| if let ImgData::Raster(d) = &i.data { d.len() } else { 0 } + i.scaled.iter().map(|s| s.bmp.px.len() * 4).sum::<usize>();
+        self.map.borrow().values().map(size).sum::<usize>() + self.anims.borrow().values().map(|a| a.heap_bytes()).sum::<usize>()
     }
     fn trim(&self) {
         let mut m = self.map.borrow_mut();
-        while self.bytes.get() > self.budget.get() {
-            let mut best: Option<(Rc<str>, usize, u64)> = None;
-            for (k, i) in m.iter() {
-                for (j, s) in i.scaled.iter().enumerate() {
-                    if s.used < self.clock.get() && best.as_ref().is_none_or(|b| s.used < b.2) {
-                        best = Some((k.clone(), j, s.used));
-                    }
-                }
-            }
-            let Some((k, j, _)) = best else { break };
-            let s = m.get_mut(&k).unwrap().scaled.remove(j);
-            self.bytes.set(self.bytes.get() - s.bmp.px.len() * 4);
+        let held: Vec<(usize, u64)> = m.values().flat_map(|i| &i.scaled).map(|s| (s.bmp.px.len() * 4, s.used)).collect();
+        let mut dropped = plume_kernel::budget::evict(&held, self.budget.get(), self.clock.get()).into_iter();
+        // The map has not changed, so its entries come in the same order.
+        for i in m.values_mut() {
+            i.scaled.retain(|_| !dropped.next().unwrap());
         }
     }
 }
@@ -358,7 +347,6 @@ impl PaintEnv for Images {
             }
         };
         let bmp = Arc::new(bmp);
-        self.bytes.set(self.bytes.get() + bmp.px.len() * 4);
         if let Some(i) = self.map.borrow_mut().get_mut(url) {
             i.scaled.push(Scaled { w, h, nearest, bmp: bmp.clone(), used: now });
         }

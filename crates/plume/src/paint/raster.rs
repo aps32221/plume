@@ -4,57 +4,27 @@ use super::Rect;
 use crate::css::color::Rgba;
 use crate::css::props::Blend;
 use crate::text::GlyphImage;
+use plume_kernel::area::{band, bands, cell, stretch, texel, BAND};
+pub use plume_kernel::pixel::{over, scale};
+use plume_kernel::pixel::{self, atop, div255, mix, xor};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 #[inline]
 pub fn premul(c: Rgba) -> u32 {
-    let a = c.a as u32;
-    if a == 255 {
-        return 0xff00_0000 | (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32;
-    }
-    let m = |v: u8| div255(v as u32 * a);
-    a << 24 | m(c.r) << 16 | m(c.g) << 8 | m(c.b)
+    pixel::premul(c.r, c.g, c.b, c.a)
 }
-#[inline(always)]
-fn div255(v: u32) -> u32 {
-    let v = v + 128;
-    (v + (v >> 8)) >> 8
-}
-/// All four channels times `a`/255.
-#[inline(always)]
-pub fn scale(p: u32, a: u32) -> u32 {
-    let rb = (p & 0x00ff_00ff) * a + 0x0080_0080;
-    let rb = ((rb + ((rb >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff;
-    let ag = ((p >> 8) & 0x00ff_00ff) * a + 0x0080_0080;
-    let ag = (ag + ((ag >> 8) & 0x00ff_00ff)) & 0xff00_ff00;
-    rb | ag
-}
-#[inline(always)]
-pub fn over(d: u32, s: u32) -> u32 {
-    let a = s >> 24;
-    if a == 255 {
-        s
-    } else if a == 0 {
-        // Premultiplied transparent pixels may still carry nothing.
-        d
-    } else {
-        s + scale(d, 255 - a)
-    }
-}
-
-const BAND: i32 = 64;
 
 /// Render `list` into `px` (row-major, `target` in device space, `stride` pixels per row).
 pub fn render(list: &List, px: &mut [u32], target: IRect, stride: usize) {
     if target.is_empty() {
         return;
     }
-    let n = ((target.h() + BAND - 1) / BAND) as usize;
+    let n = bands(target.y0, target.y1);
     let threads = if list.items.len() < 4 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(n).min(8) };
     let run = |i: usize, buf: &mut [u32]| {
-        let y0 = target.y0 + i as i32 * BAND;
-        let r = IRect { x0: target.x0, y0, x1: target.x1, y1: (y0 + BAND).min(target.y1) };
+        let (y0, y1) = band(target.y0, target.y1, i);
+        let r = IRect { x0: target.x0, y0, x1: target.x1, y1 };
         Band { list, r, layers: vec![], mask: None, cov: vec![] }.run(buf, stride);
     };
     if threads <= 1 {
@@ -361,7 +331,7 @@ fn mask_at(m: &Mask, x: i32, y: i32) -> u32 {
         None => 255,
         Some((r, d)) => {
             if r.contains(x, y) {
-                d[(y - r.y0) as usize * r.w() as usize + (x - r.x0) as usize] as u32
+                d[cell(x, y, r.x0, r.y0, r.x1, r.y1)] as u32
             } else {
                 0
             }
@@ -510,21 +480,15 @@ fn draw(list: &List, op: &Op, d: &mut Dst, r: IRect, mask: Mask, cov: &mut Vec<f
 }
 
 fn sample_nearest(b: &Bitmap, x: f32, y: f32) -> u32 {
-    let xi = (x.floor() as i32).clamp(0, b.w as i32 - 1);
-    let yi = (y.floor() as i32).clamp(0, b.h as i32 - 1);
-    b.px[yi as usize * b.w as usize + xi as usize]
+    b.px[texel(x.floor() as i32, y.floor() as i32, b.w, b.h)]
 }
 fn sample_bilinear(b: &Bitmap, x: f32, y: f32) -> u32 {
     let (x, y) = (x - 0.5, y - 0.5);
     let (fx, fy) = (x.floor(), y.floor());
     let (tx, ty) = (((x - fx) * 256.0) as u32, ((y - fy) * 256.0) as u32);
-    let at = |x: i32, y: i32| b.px[y.clamp(0, b.h as i32 - 1) as usize * b.w as usize + x.clamp(0, b.w as i32 - 1) as usize];
+    let at = |x: i32, y: i32| b.px[texel(x, y, b.w, b.h)];
     let (x, y) = (fx as i32, fy as i32);
-    let lerp = |a: u32, b: u32, t: u32| -> u32 {
-        let f = |s: u32| (((a >> s) & 255) * (256 - t) + ((b >> s) & 255) * t + 128) >> 8;
-        f(24) << 24 | f(16) << 16 | f(8) << 8 | f(0)
-    };
-    lerp(lerp(at(x, y), at(x + 1, y), tx), lerp(at(x, y + 1), at(x + 1, y + 1), tx), ty)
+    mix(mix(at(x, y), at(x + 1, y), tx), mix(at(x, y + 1), at(x + 1, y + 1), tx), ty)
 }
 
 fn glyph(d: &mut Dst, g: &GlyphImage, x: i32, y: i32, clip: IRect, c: u32, mask: &Mask) {
@@ -618,31 +582,17 @@ fn shadow(d: &mut Dst, s: &ShadowOp, r: IRect, mask: &Mask, cov: &mut Vec<f32>) 
     let hole = s.hole.map(Shape::RRect);
     let mut sc = hole.as_ref().map(|h| Scan::new(h, r));
     let (dw, dh) = (s.dst.w(), s.dst.h());
-    let map = |v: i32, len: i32, m: u32, n: u32| -> Option<usize> {
-        if v < 0 || v >= len {
-            return None;
-        }
-        // Left part, stretched middle, right part.
-        let after = n as i32 - m as i32 - 1;
-        Some(if v < m as i32 {
-            v as usize
-        } else if v >= len - after {
-            (n as i32 - (len - v)) as usize
-        } else {
-            m as usize
-        })
-    };
     for y in r.y0..r.y1 {
         if let Some(sc) = &mut sc {
             cov.clear();
             cov.resize(r.w() as usize, 0.0);
             sc.row(y, r.x0, cov);
         }
-        let my = map(y - s.dst.y0, dh, s.my, s.h);
+        let my = stretch(y - s.dst.y0, dh, s.my, s.h);
         let row = d.row(y, r.x0, r.x1);
         for (i, p) in row.iter_mut().enumerate() {
             let x = r.x0 + i as i32;
-            let mut a = match (my, map(x - s.dst.x0, dw, s.mx, s.w)) {
+            let mut a = match (my, stretch(x - s.dst.x0, dw, s.mx, s.w)) {
                 (Some(my), Some(mx)) => s.mask[my * s.w as usize + mx] as u32,
                 _ => 0,
             };
@@ -682,15 +632,9 @@ fn composite(d: &mut Dst, l: &Layer, mask: Mask) {
                 LayerOp::Copy => *p = scale(s, m),
                 LayerOp::DstOut => *p = scale(*p, 255 - div255((s >> 24) * m)),
                 LayerOp::DstOver => *p = over(scale(s, m), *p),
-                LayerOp::SrcAtop => {
-                    let s = scale(s, m);
-                    *p = scale(s, *p >> 24) + scale(*p, 255 - (s >> 24));
-                }
+                LayerOp::SrcAtop => *p = atop(*p, scale(s, m)),
                 LayerOp::SrcOut => *p = scale(s, div255((255 - (*p >> 24)) * m)),
-                LayerOp::Xor => {
-                    let s = scale(s, m);
-                    *p = scale(s, 255 - (*p >> 24)) + scale(*p, 255 - (s >> 24));
-                }
+                LayerOp::Xor => *p = xor(*p, scale(s, m)),
                 LayerOp::DstIn => *p = scale(*p, div255((s >> 24) * m)),
                 LayerOp::Blend(b) => {
                     if s >> 24 == 0 || m == 0 {

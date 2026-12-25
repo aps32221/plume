@@ -16,7 +16,7 @@ It contains no code from Blink, Gecko or WebKit. The HTML parser, CSS cascade, l
 - **Easy to embed.** The core renders into a plain `&mut [u32]` buffer. It needs no window, no GPU and no network. Everything a page wants from outside goes through one trait, `Host`, so your program decides what a page may do.
 - **Light on memory.** A browser built on Plume used 4 to 8 times less memory than Edge on five test pages. Elements that match the same rules share one style, fonts are memory-mapped, and the image and glyph caches have upper limits.
 - **Measured in the open.** Results from the official web platform tests are listed below, weak areas included. The test versions are pinned, so you can repeat them.
-- **Partly proved.** Nine algorithms, most of them about memory and speed, have models proved in Lean 4: cache limits, style sharing, restyling, blurring, thread scheduling and more. Random tests compare the Rust code with most of them.
+- **Partly proved.** The Rust code for blending pixels, indexing pictures, reading MP4 boxes and limiting image memory is itself proved with Verus. Nine algorithms, most of them about memory and speed, have models proved in Lean 4: cache limits, style sharing, restyling, blurring, thread scheduling and more. Random tests compare the Rust code with most of them.
 - **Free to use.** MIT or Apache-2.0, at your choice. Commercial use is fine.
 
 It suits HTML-to-image rendering, app interfaces written in HTML, automated page checks, and learning how a browser works. It is version 0.1 and **not a replacement for Chrome or Firefox**: large modern sites may look wrong or miss features. See [What is missing](#what-is-missing).
@@ -130,7 +130,18 @@ JavaScript runs in an interpreter without a JIT, so pages with heavy scripts are
 
 ## Proofs
 
-[proofs/Plume.lean](proofs/Plume.lean) proves properties of **models** of nine algorithms, most of them about memory and speed. It contains no `sorry`.
+There are two kinds. [proofs/README.md](proofs/README.md) says what each covers and what you still have to trust.
+
+**The code itself.** [crates/plume-kernel](crates/plume-kernel/src/lib.rs) holds small functions the engine runs, with contracts that [Verus](https://github.com/verus-lang/verus) checks against their Rust source. The method is that of Anthropic's [Rattle](https://github.com/anthropics/rattle).
+
+| Functions | Proved for every input they accept |
+|---|---|
+| Blending pixels | Fast arithmetic without divisions gives the exactly rounded result, and no channel overflows into another |
+| Indexing pictures, splitting work | Every index lies inside the picture, and every row belongs to one thread's band |
+| Finding numbers, boxes and samples in MP4 files | Any bytes at all are handled without a panic or a read outside the file |
+| Limiting image memory | The budget holds unless the current frame alone needs more, the oldest pictures go first, and no more than necessary |
+
+**Models.** [proofs/Plume.lean](proofs/Plume.lean) proves properties of **models** of nine algorithms, most of them about memory and speed. It contains no `sorry`.
 
 **Memory**
 
@@ -163,7 +174,7 @@ JavaScript runs in an interpreter without a JIT, so pages with heavy scripts are
 
 What this does not say:
 
-- The Rust code itself is not proved. Random tests in [crates/plume/tests/model.rs](crates/plume/tests/model.rs) compare it with the models, except for the thread schedule and the amounts of work, which they do not measure.
+- Apart from `plume-kernel`, the Rust code itself is not proved. Random tests in [crates/plume/tests/model.rs](crates/plume/tests/model.rs) compare it with the models, except for the thread schedule and the amounts of work, which they do not measure.
 - The models simplify. Blurring uses whole numbers instead of floating point, the thread model ignores the cost of starting threads, and `Restyle` assumes that the right styles were marked as out of date.
 - There is no proof that the engine as a whole is the fastest or the smallest. For that, see the measurements above.
 
@@ -175,7 +186,7 @@ cargo test --profile fast                       # unit, model and html5lib tests
 cargo build --profile fast -p plume-cli
 target/fast/plume reftest testdata/wpt          # all layout tests
 target/fast/plume wpt testdata/wpt dom          # script tests of one directory
-lean proofs/Plume.lean                          # the proofs, with Lean 4
+bash tools/verify.sh                            # the proofs, with Verus and Lean 4
 ```
 
 ## Built with

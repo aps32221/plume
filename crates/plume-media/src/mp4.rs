@@ -1,5 +1,6 @@
 //! Fragmented MP4 as Media Source Extensions append it: an initialization segment, then fragments,
 //! cut into pieces of any size.
+use plume_kernel::bytes::{box_at, place, u16_at as u16_, u32_at as u32_, u64_at as u64_, Place};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Codec {
@@ -43,32 +44,15 @@ pub enum Event {
     Sample(Sample),
 }
 
-fn u16_(b: &[u8], o: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(b.get(o..o + 2)?.try_into().ok()?))
-}
-fn u32_(b: &[u8], o: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(b.get(o..o + 4)?.try_into().ok()?))
-}
-fn u64_(b: &[u8], o: usize) -> Option<u64> {
-    Some(u64::from_be_bytes(b.get(o..o + 8)?.try_into().ok()?))
-}
-
 /// The boxes directly inside `b`.
 struct Boxes<'a>(&'a [u8]);
 impl<'a> Iterator for Boxes<'a> {
     type Item = (&'a [u8], &'a [u8]);
     fn next(&mut self) -> Option<Self::Item> {
         let b = self.0;
-        let (mut n, mut head) = (u32_(b, 0)? as usize, 8);
-        let kind = b.get(4..8)?;
-        if n == 1 {
-            (n, head) = (u64_(b, 8)? as usize, 16);
-        } else if n == 0 {
-            n = b.len();
-        }
-        let body = b.get(head..n)?;
-        self.0 = &b[n..];
-        Some((kind, body))
+        let (head, end) = box_at(b)?;
+        self.0 = &b[end..];
+        Some((&b[4..8], &b[head..end]))
     }
 }
 fn child<'a>(b: &'a [u8], kind: &[u8]) -> Option<&'a [u8]> {
@@ -115,10 +99,10 @@ fn esds(b: &[u8]) -> Option<Vec<u8>> {
 
 fn track(b: &[u8], movie: u32) -> Option<Track> {
     let tkhd = child(b, b"tkhd")?;
-    let id = u32_(tkhd, if tkhd[0] == 1 { 20 } else { 12 })?;
+    let id = u32_(tkhd, if *tkhd.first()? == 1 { 20 } else { 12 })?;
     let mdia = child(b, b"mdia")?;
     let mdhd = child(mdia, b"mdhd")?;
-    let scale = u32_(mdhd, if mdhd[0] == 1 { 20 } else { 12 })?.max(1);
+    let scale = u32_(mdhd, if *mdhd.first()? == 1 { 20 } else { 12 })?.max(1);
     let stsd = path(mdia, &[b"minf", b"stbl", b"stsd"])?;
     let mut t = Track { id, codec: Codec::Aac(vec![]), scale, size: (0, 0), rate: 0, channels: 0, base: (0, 0, 0), start: 0 };
     let known = Boxes(stsd.get(8..)?).any(|(kind, e)| {
@@ -139,7 +123,7 @@ fn track(b: &[u8], movie: u32) -> Option<Track> {
         true
     });
     if let Some(e) = path(b, &[b"edts", b"elst"]) {
-        let long = e[0] == 1;
+        let long = *e.first()? == 1;
         let mut o = 8;
         let mut wait = 0;
         for _ in 0..u32_(e, 4)? {
@@ -155,6 +139,8 @@ fn track(b: &[u8], movie: u32) -> Option<Track> {
     known.then_some(t)
 }
 
+/// The most samples in one fragment, more than six hours of sound.
+const MAX_PIECES: usize = 1 << 20;
 /// Where the samples of a fragment are: offsets from the start of its `moof`.
 struct Piece {
     at: u64,
@@ -194,19 +180,16 @@ impl Parser {
         self.buf.extend_from_slice(d);
         loop {
             // Samples whose bytes have arrived.
-            let end = self.gone + self.buf.len() as u64;
             while let Some(p) = self.left.front() {
-                if p.at < self.gone {
-                    self.left.pop_front();
-                    continue;
+                match place(p.at, p.len, self.gone, self.buf.len()) {
+                    Place::Gone => _ = self.left.pop_front(),
+                    Place::Later => break,
+                    Place::Here(a, z) => {
+                        let mut p = self.left.pop_front().unwrap();
+                        p.s.data = self.buf[a..z].into();
+                        out.push(Event::Sample(p.s));
+                    }
                 }
-                if p.at + p.len as u64 > end {
-                    break;
-                }
-                let mut p = self.left.pop_front().unwrap();
-                let o = (p.at - self.gone) as usize;
-                p.s.data = self.buf[o..o + p.len as usize].into();
-                out.push(Event::Sample(p.s));
             }
             if self.mdat > self.gone {
                 let keep = self.left.front().map_or(self.mdat, |p| p.at.min(self.mdat));
@@ -306,6 +289,10 @@ impl Parser {
             for (_, r) in Boxes(traf).filter(|x| x.0 == b"trun") {
                 let fl = u32_(r, 0)? & 0xff_ffff;
                 let n = u32_(r, 4)?;
+                // Samples may take no bytes at all in the file, so it does not bound their number.
+                if n as usize > MAX_PIECES - out.len() {
+                    return None;
+                }
                 let mut o = 8;
                 if fl & 1 != 0 {
                     at = base.checked_add_signed(u32_(r, o)? as i32 as i64)?;

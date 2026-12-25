@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+plume-kernel = { path = "../plume-kernel" }
 encoding_rs = "0.8"
 memmap2 = "0.9"
 swash = "0.2"

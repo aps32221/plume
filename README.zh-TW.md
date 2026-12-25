@@ -16,7 +16,7 @@ Plume 是用 Rust 從頭寫的瀏覽器渲染核心。給它 HTML、CSS 和 Java
 - **容易嵌入**：核心直接把畫面寫進 `&mut [u32]` 緩衝區，不需要視窗、GPU 或網路。頁面對外的需求都經過 `Host` 這個介面，頁面能做什麼由你的程式決定。
 - **節省記憶體**：在五個測試頁面上，用 Plume 製作的瀏覽器只用了 Edge 的 1/4 到 1/8。符合相同規則的元素共用同一份樣式，字型以記憶體映射讀取，圖片與字形快取都有上限。
 - **成績公開**：下方列出官方 web-platform-tests 的結果，弱項也一併列出。測試版本固定，任何人都能重跑。
-- **部分演算法有證明**：九個演算法的模型以 Lean 4 證明，大部分和記憶體與速度有關，包括快取上限、樣式共用、局部重算、模糊與執行緒分工，其中多數再以隨機測試和 Rust 程式比對。
+- **部分程式有證明**：像素混色、圖片索引、MP4 讀取與圖片記憶體上限的 Rust 程式碼，本身就以 Verus 證明。另有九個演算法的模型以 Lean 4 證明，大部分和記憶體與速度有關，包括快取上限、樣式共用、局部重算、模糊與執行緒分工，其中多數再以隨機測試和 Rust 程式比對。
 - **自由使用**：MIT 或 Apache-2.0 任選，可以商業使用。
 
 適合的用途包括把 HTML 轉成圖片、用 HTML 寫應用程式介面、自動檢查網頁，以及學習瀏覽器的運作方式。目前是 0.1 版，**還不能取代 Chrome 或 Firefox**，大型網站可能會排版不同或缺少功能，詳見[尚未支援](#尚未支援)。
@@ -130,7 +130,18 @@ JavaScript 以直譯器執行，沒有 JIT，所以腳本很重的網頁會明�
 
 ## 形式化證明
 
-[proofs/Plume.lean](proofs/Plume.lean) 證明了九個演算法**模型**的性質，大部分和記憶體與速度有關，沒有使用 `sorry`。
+證明分成兩種，各自的範圍與仍需信任的部分寫在 [proofs/README.md](proofs/README.md)（英文）。
+
+**程式碼本身**：[crates/plume-kernel](crates/plume-kernel/src/lib.rs) 收錄引擎實際執行的小函式，契約由 [Verus](https://github.com/verus-lang/verus) 直接對 Rust 原始碼檢查。做法參考 Anthropic 的 [Rattle](https://github.com/anthropics/rattle)。
+
+| 函式 | 對所有符合前提的輸入都成立 |
+|---|---|
+| 像素混色 | 不用除法的快速算法，結果等於精確值四捨五入，而且色版之間不會溢位 |
+| 圖片索引與分工 | 索引一定落在圖片內，每一列恰好屬於一條橫帶 |
+| 在 MP4 檔中找出數字、區塊與取樣 | 任何內容都不會造成 panic，也不會讀到檔案外 |
+| 圖片記憶體上限 | 除非單一畫面本身就需要更多，否則不超過預算；最久沒用的先丟，也不會多丟 |
+
+**模型**：[proofs/Plume.lean](proofs/Plume.lean) 證明了九個演算法**模型**的性質，大部分和記憶體與速度有關，沒有使用 `sorry`。
 
 **記憶體**
 
@@ -163,7 +174,7 @@ JavaScript 以直譯器執行，沒有 JIT，所以腳本很重的網頁會明�
 
 這些證明的範圍有限：
 
-- Rust 程式碼本身沒有經過證明，由 [crates/plume/tests/model.rs](crates/plume/tests/model.rs) 的隨機測試和模型比對。執行緒的分工與實際工作量不在測試範圍內。
+- 除了 `plume-kernel`，Rust 程式碼本身沒有經過證明，由 [crates/plume/tests/model.rs](crates/plume/tests/model.rs) 的隨機測試和模型比對。執行緒的分工與實際工作量不在測試範圍內。
 - 模型經過簡化。模糊以整數計算，不含浮點誤差；執行緒模型不計啟動成本；`Restyle` 假設需要更新的樣式都已正確標記。
 - 沒有證明整個引擎最快或最省記憶體，這部分請看上面的實測。
 
@@ -175,7 +186,7 @@ cargo test --profile fast                       # 單元、模型與 html5lib �
 cargo build --profile fast -p plume-cli
 target/fast/plume reftest testdata/wpt          # 全部排版測試
 target/fast/plume wpt testdata/wpt dom          # 單一目錄的腳本測試
-lean proofs/Plume.lean                          # 檢查證明，需要 Lean 4
+bash tools/verify.sh                            # 檢查證明，使用 Verus 與 Lean 4
 ```
 
 ## 使用的其他專案
